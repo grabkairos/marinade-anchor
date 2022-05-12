@@ -1,3 +1,4 @@
+use crate::error::CommonError;
 use crate::{checks::check_owner_program, stake_system::StakeSystemHelpers};
 use std::convert::TryFrom;
 
@@ -9,7 +10,11 @@ use anchor_lang::solana_program::{
     system_instruction, system_program,
 };
 
-use crate::{checks::check_address, state::StateHelpers, DeactivateStake};
+use crate::{
+    checks::{check_address, check_stake_amount_and_validator},
+    state::StateHelpers,
+    DeactivateStake,
+};
 
 impl<'info> DeactivateStake<'info> {
     //
@@ -33,18 +38,14 @@ impl<'info> DeactivateStake<'info> {
         )?;
         check_address(self.stake_program.key, &stake::program::ID, "stake_program")?;
 
-        let mut stake = self
-            .state
-            .stake_system
-            .get(&self.stake_list.data.as_ref().borrow(), stake_index)?;
-        if self.stake_account.to_account_info().key != &stake.stake_account {
-            msg!(
-                "Stake account {} must match stake_list[{}] = {}. Maybe list layout was changed",
-                self.stake_account.to_account_info().key,
-                stake_index,
-                &stake.stake_account
-            );
-            return Err(ProgramError::InvalidAccountData);
+        let mut stake = self.state.stake_system.get_checked(
+            &self.stake_list.data.as_ref().borrow(),
+            stake_index,
+            self.stake_account.to_account_info().key,
+        )?;
+        // check the account is not already in emergency_unstake
+        if stake.is_emergency_unstaking != 0 {
+            return Err(crate::CommonError::StakeAccountIsEmergencyUnstaking.into());
         }
 
         let mut validator = self
@@ -83,31 +84,12 @@ impl<'info> DeactivateStake<'info> {
             .total_active_balance
             .saturating_sub(total_unstake_delta);
 
-        // check currently_staked in this account
-        {
-            let currently_staked = if let Some(delegation) = self.stake_account.delegation() {
-                if delegation.voter_pubkey != validator.validator_account {
-                    msg!(
-                        "Invalid stake validator index. Need to point into validator {}",
-                        validator.validator_account
-                    );
-                    return Err(ProgramError::InvalidInstructionData);
-                }
-                delegation.stake
-            } else {
-                msg!(
-                    "Stake {} must be delegated!",
-                    self.stake_account.to_account_info().key
-                );
-                return Err(ProgramError::InvalidAccountData);
-            };
-
-            if stake.last_update_delegated_lamports != currently_staked {
-                msg!("Deactivation of not updated stake {}", stake.stake_account);
-                // Not error, update it after deactivation
-                // return Err(ProgramError::InvalidAccountData);
-            }
-        }
+        // check currently_staked in this account & validator vote-key
+        check_stake_amount_and_validator(
+            &self.stake_account.inner,
+            stake.last_update_delegated_lamports,
+            &validator.validator_account,
+        )?;
 
         // compute target for this particular validator (total_stake_target * score/total_score)
         let validator_stake_target = self
@@ -234,6 +216,7 @@ impl<'info> DeactivateStake<'info> {
                 self.split_stake_account.key,
                 split_amount,
                 &self.clock,
+                0, // is_emergency_unstaking? no
             )?;
 
             let stake_accout_len = std::mem::size_of::<StakeState>();
@@ -333,7 +316,10 @@ impl<'info> DeactivateStake<'info> {
             split_amount
         };
         // we now consider amount no longer "active" for this specific validator
-        validator.active_balance = validator.active_balance.saturating_sub(unstaked_amount);
+        validator.active_balance = validator
+            .active_balance
+            .checked_sub(unstaked_amount)
+            .ok_or(CommonError::CalculationFailure)?;
         // Any stake-delta activity must activate stake delta mode
         self.state.stake_system.last_stake_delta_epoch = self.clock.epoch;
         // and in state totals,
@@ -342,7 +328,8 @@ impl<'info> DeactivateStake<'info> {
             .state
             .validator_system
             .total_active_balance
-            .saturating_sub(unstaked_amount);
+            .checked_sub(unstaked_amount)
+            .ok_or(CommonError::CalculationFailure)?;
         self.state.stake_system.delayed_unstake_cooling_down = self
             .state
             .stake_system
